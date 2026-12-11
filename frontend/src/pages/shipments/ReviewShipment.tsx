@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ar } from '@/i18n/ar';
 import { inventoryApi } from '@/lib/inventory-api';
-import { extractApiError } from '@/lib/api-error';
+import { extractApiError, extractApiErrorParts, type ApiErrorParts } from '@/lib/api-error';
 import { usePermissions } from '@/lib/permissions';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -14,6 +14,7 @@ import { FilterChip } from '@/components/FilterChip';
 import { ShipmentStatusPill } from '@/components/shipments/ShipmentStatusPill';
 import { StatusPill, type StatusTone } from '@/components/StatusPill';
 import { ErrorBanner } from '@/components/ErrorBanner';
+import { ApiErrorAlert } from '@/components/ApiErrorAlert';
 import type { ShipmentLineDetail } from '@/lib/inventory-types';
 
 const LINE_STATUS_TONE: Record<string, StatusTone> = {
@@ -75,7 +76,7 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
 
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [reason, setReason] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ApiErrorParts | null>(null);
   const [confirmRejectAll, setConfirmRejectAll] = useState(false);
   // null = not chosen yet: pending while there is something to receive, else received.
   const [lineFilter, setLineFilter] = useState<LineFilter | null>(null);
@@ -101,7 +102,7 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
       if (action === 'reject') setReason('');
       setError(null);
     },
-    onError: (e) => setError(extractApiError(e)),
+    onError: (e) => setError(extractApiErrorParts(e)),
   });
 
   if (q.isError && !q.data) {
@@ -123,6 +124,9 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
   const canReview = isReviewable && !readOnly && canApprove;
 
   const pendingIds = shipment.lines.filter((l) => l.status === 'pending').map((l) => l.id);
+  // Pending lines whose توب left the طلبية another way: they can only be closed (رفض).
+  const staleIds = new Set(shipment.lines.filter((l) => l.status === 'pending' && l.roll_issue_ar).map((l) => l.id));
+  const receivableIds = pendingIds.filter((lineId) => !staleIds.has(lineId));
   const acceptedCount = shipment.lines.filter((l) => l.status === 'accepted').length;
   const rejectedCount = shipment.lines.filter((l) => l.status === 'rejected').length;
 
@@ -149,6 +153,7 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
 
   const selectedLines = shipment.lines.filter((l) => selected.has(l.id));
   const selectedPending = selectedLines.filter((l) => l.status === 'pending').map((l) => l.id);
+  const selectedReceivable = selectedPending.filter((lineId) => !staleIds.has(lineId));
   const selectedDecided = selectedLines.filter((l) => l.status !== 'pending').map((l) => l.id);
 
   const busy = review.isPending;
@@ -195,9 +200,12 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
         }
       />
 
-      {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          {error}
+      {error && <ApiErrorAlert error={error} />}
+
+      {canReview && staleIds.size > 0 && (
+        <div role="status" className="rounded-md border border-warning bg-warning-subtle px-4 py-3 text-sm text-warning-foreground space-y-1">
+          <p className="font-medium">{ar.shipments.staleLinesTitle.replace('{n}', String(staleIds.size))}</p>
+          <p>{ar.shipments.staleLinesHint}</p>
         </div>
       )}
 
@@ -237,10 +245,10 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
               <Button
                 size="sm"
                 className="cursor-pointer"
-                disabled={busy || pendingIds.length === 0}
-                onClick={() => run(pendingIds, 'accept')}
+                disabled={busy || receivableIds.length === 0}
+                onClick={() => run(receivableIds, 'accept')}
               >
-                {ar.shipments.acceptAll} ({pendingIds.length})
+                {ar.shipments.acceptAll} ({receivableIds.length})
               </Button>
               <Button
                 size="sm"
@@ -270,10 +278,10 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
                 <Button
                   size="sm"
                   className="cursor-pointer"
-                  disabled={busy || selectedPending.length === 0}
-                  onClick={() => run(selectedPending, 'accept')}
+                  disabled={busy || selectedReceivable.length === 0}
+                  onClick={() => run(selectedReceivable, 'accept')}
                 >
-                  {ar.shipments.acceptSelected} ({selectedPending.length})
+                  {ar.shipments.acceptSelected} ({selectedReceivable.length})
                 </Button>
                 <Button
                   size="sm"
@@ -379,6 +387,11 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
                         )}
                         <td className="py-2.5 font-mono tabular-num text-foreground text-xs">
                           {l.internal_barcode}
+                          {l.roll_issue_ar && (
+                            <p className="mt-1 font-sans text-xs text-warning-foreground whitespace-normal">
+                              {l.roll_issue_ar}
+                            </p>
+                          )}
                         </td>
                         <td>
                           {l.color_name_ar}
@@ -399,14 +412,16 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
                             <div className="flex flex-wrap items-center gap-1.5 py-1">
                               {canReview && l.status === 'pending' && (
                                 <>
-                                  <Button
-                                    size="sm"
-                                    className="h-8 cursor-pointer"
-                                    disabled={busy}
-                                    onClick={() => run([l.id], 'accept')}
-                                  >
-                                    {ar.shipments.accept}
-                                  </Button>
+                                  {!staleIds.has(l.id) && (
+                                    <Button
+                                      size="sm"
+                                      className="h-8 cursor-pointer"
+                                      disabled={busy}
+                                      onClick={() => run([l.id], 'accept')}
+                                    >
+                                      {ar.shipments.accept}
+                                    </Button>
+                                  )}
                                   <Button
                                     size="sm"
                                     variant="outline"
@@ -414,7 +429,7 @@ export function ReviewShipmentPage({ readOnly = false }: { readOnly?: boolean })
                                     disabled={busy}
                                     onClick={() => run([l.id], 'reject')}
                                   >
-                                    {ar.shipments.reject}
+                                    {staleIds.has(l.id) ? ar.shipments.closeStaleLine : ar.shipments.reject}
                                   </Button>
                                 </>
                               )}

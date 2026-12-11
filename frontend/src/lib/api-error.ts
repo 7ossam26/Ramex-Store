@@ -11,7 +11,17 @@ interface ApiErrorData {
   error?: string;
   message?: string;
   issues?: ZodIssue[];
+  /** One line per affected item: why it failed (e.g. where the توب is now). */
+  details?: string[];
+  /** What the user can do about it. */
+  hint?: string;
 }
+
+export type ApiErrorParts = {
+  message: string;
+  details: string[];
+  hint: string | null;
+};
 
 const hasArabic = (s: string) => /[؀-ۿ]/.test(s);
 
@@ -34,7 +44,25 @@ function translateZodIssue(issue: ZodIssue): string {
   }
 }
 
+/** Message plus the server's explanation, for screens that lay them out separately. */
+export function extractApiErrorParts(e: unknown): ApiErrorParts {
+  const message = extractApiMessage(e);
+  if (!axios.isAxiosError(e)) return { message, details: [], hint: null };
+  const data = e.response?.data as ApiErrorData | undefined;
+  return {
+    message,
+    details: Array.isArray(data?.details) ? data.details : [],
+    hint: typeof data?.hint === 'string' && data.hint ? data.hint : null,
+  };
+}
+
+/** One string: the message, then each explanation line and the hint on their own lines. */
 export function extractApiError(e: unknown): string {
+  const { message, details, hint } = extractApiErrorParts(e);
+  return [message, ...details, ...(hint ? [hint] : [])].join('\n');
+}
+
+function extractApiMessage(e: unknown): string {
   if (axios.isAxiosError(e)) {
     const data = e.response?.data as ApiErrorData | undefined;
     if (data?.error === 'validation' && Array.isArray(data.issues) && data.issues.length > 0) {

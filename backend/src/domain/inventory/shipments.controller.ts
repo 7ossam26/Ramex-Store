@@ -10,6 +10,7 @@ import {
   ReviewShipmentLineSchema,
 } from './inventory.schemas.js';
 import * as svc from './shipments.service.js';
+import { errorBody } from '../../lib/domainError.js';
 
 const ERR_MAP: Record<string, { status: number; message: string }> = {
   SHIPMENT_NOT_FOUND: { status: 404, message: 'الطلبية غير موجودة' },
@@ -28,7 +29,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
   ROLL_ALREADY_IN_SHIPMENT: { status: 409, message: 'هذا التوب مضاف بالفعل إلى طلبية أخرى' },
   MISSING_FABRIC_PRICE: { status: 422, message: 'يجب إدخال سعر مرجعي لكل خامة مقبولة' },
   METER_ROLL_MISSING_LENGTH: { status: 422, message: 'اتواب بخامة (متر) بدون طول محدد — يرجى تحديث الطول أولاً' },
-  ROLL_NOT_IN_TRANSIT: { status: 409, message: 'هذا التوب ليس «جاري الشحن» — لا يمكن استلامه أو رفضه' },
+  ROLL_NOT_IN_TRANSIT: { status: 409, message: 'لا يمكن استلام توب ليس «جاري الشحن» — خرج من الطلبية بعد إرسالها' },
   ROLL_NOT_IN_REQUEST: { status: 409, message: 'هذا التوب غير مطلوب في هذا الطلب — لا يمكن إضافته للشحنة' },
   ROLL_ALREADY_SCANNED: { status: 409, message: 'تم مسح هذا التوب بالفعل في هذه الشحنة' },
   ROLL_RESERVED_FOR_REQUEST: { status: 409, message: 'هذا التوب محجوز لطلب من المحل — لا يمكن إضافته لطلبية يدوية' },
@@ -48,12 +49,7 @@ function handleDomainError(e: unknown, res: Response): boolean {
   }
   if (e instanceof Error && ERR_MAP[e.message]) {
     const { status, message } = ERR_MAP[e.message]!;
-    const barcodes = (e as Error & { barcodes?: string[] }).barcodes;
-    if (barcodes && barcodes.length > 0) {
-      res.status(status).json({ error: e.message, message: `${message}: ${barcodes.join('، ')}`, barcodes });
-    } else {
-      res.status(status).json({ error: e.message, message });
-    }
+    res.status(status).json(errorBody(e, message));
     return true;
   }
   return false;

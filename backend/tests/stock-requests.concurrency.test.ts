@@ -281,7 +281,7 @@ describe.skipIf(!RUN_DB).sequential('stock requests — concurrency', () => {
       if (pack.status === 'fulfilled') {
         expect(final).toMatchObject({ status: 'in_transit', warehouse: 'factory' });
         expect(item.status).toBe('packing');
-        expect(['ROLL_NOT_AVAILABLE']).toContain(errCode(sale));
+        expect(['ROLL_IN_TRANSIT']).toContain(errCode(sale));
       } else {
         expect(final.status).toBe('sold');
         expect(item.status).toBe('unavailable');

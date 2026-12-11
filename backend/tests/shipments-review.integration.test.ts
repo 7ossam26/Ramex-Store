@@ -1,6 +1,7 @@
 // الطلبيات: «جاري الشحن» lock on أتواب added to a طلبية, review decisions
 // taking effect immediately (partial deliveries), undo while untouched, and
 // the طلبية closing itself once nothing is pending.
+import type { Knex } from 'knex';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { db } from '../src/db/connection.js';
 import { createFabric } from '../src/domain/items/fabrics.service.js';
@@ -15,11 +16,13 @@ import { create as createCustomerRecord } from '../src/domain/customers/customer
 import { createSale } from '../src/domain/sales/invoices.service.js';
 import { cancelStocktake, getStocktake, startStocktake, StocktakeBlockedError } from '../src/domain/inventory/stocktake.service.js';
 import { up as repairLegacyTransit } from '../src/db/migrations/103_backfill_roll_in_transit.js';
+import { down as dropRollGuard, up as addRollGuard } from '../src/db/migrations/106_roll_shipment_lock_guard.js';
 import {
   acceptShipment,
   addRoll,
   createDraft,
   deleteDraft,
+  getShipment,
   removeLine,
   reviewLine,
   reviewLines,
@@ -92,6 +95,24 @@ async function code(p: Promise<unknown>): Promise<string> {
   } catch (e) {
     return (e as Error & { code?: string }).code ?? (e as Error).message;
   }
+}
+
+async function failure(p: Promise<unknown>): Promise<Error & { details?: string[]; hint?: string }> {
+  try {
+    await p;
+  } catch (e) {
+    return e as Error & { details?: string[]; hint?: string };
+  }
+  throw new Error('EXPECTED_FAILURE');
+}
+
+/** Recreate a legacy state that the migration-106 guard now refuses. */
+async function withoutGuard(fn: (trx: Knex.Transaction) => Promise<unknown>): Promise<void> {
+  await db.transaction(async (trx) => {
+    await trx.raw('ALTER TABLE rolls DISABLE TRIGGER trg_rolls_shipment_lock');
+    await fn(trx);
+    await trx.raw('ALTER TABLE rolls ENABLE TRIGGER trg_rolls_shipment_lock');
+  });
 }
 
 /** Draft with the given أتواب; returns shipment and line ids in roll order. */
@@ -335,21 +356,106 @@ describe.skipIf(!RUN_DB).sequential('shipment review + in-transit lock', () => {
     expect(await rollCount()).toBe(rowsBefore);
   });
 
-  it('only a توب still «جاري الشحن» can be received or rejected — nothing is written otherwise', async () => {
+  it('only a توب still «جاري الشحن» can be received — nothing is written otherwise', async () => {
     const { rollIds: [a] } = await makeFactoryRolls(1);
     const { shipmentId, lineIds: [la] } = await draftWith([a]);
     await submit(shipmentId, actorUserId);
-    await db('rolls').where({ id: a }).update({ status: 'in_stock' }); // the legacy inconsistency migration 103 repairs
+    await withoutGuard((trx) => trx('rolls').where({ id: a }).update({ status: 'in_stock' })); // the legacy inconsistency migration 103 repairs
 
-    expect(await code(reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'accept' }))).toBe('ROLL_NOT_IN_TRANSIT');
-    expect(await code(reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'reject' }))).toBe('ROLL_NOT_IN_TRANSIT');
+    const err = await failure(reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'accept' }));
+    expect(err.message).toBe('ROLL_NOT_IN_TRANSIT');
+    expect(err.details?.[0]).toContain('«متاح» في مخزن المصنع');
+    expect(err.hint).toBeTruthy();
     expect((await db('shipment_lines').where({ id: la }).first('status')).status).toBe('pending');
     expect(await shipmentMoves(shipmentId, 'shipment_in')).toBe(0);
-    expect(await shipmentMoves(shipmentId, 'shipment_reject_back')).toBe(0);
     expect(await rollState(a)).toEqual({ status: 'in_stock', warehouse: 'factory' });
 
     await db('rolls').where({ id: a }).update({ status: 'in_transit' });
     await reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'accept' });
+    expect(await rollState(a)).toEqual({ status: 'in_stock', warehouse: 'shop' });
+  });
+
+  it('a legacy line whose توب is back «متاح» in the factory is rejected the normal way', async () => {
+    const { rollIds: [a] } = await makeFactoryRolls(1);
+    const { shipmentId, lineIds: [la] } = await draftWith([a]);
+    await submit(shipmentId, actorUserId);
+    await withoutGuard((trx) => trx('rolls').where({ id: a }).update({ status: 'in_stock' }));
+
+    await reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'reject' });
+    expect((await db('shipment_lines').where({ id: la }).first('status')).status).toBe('rejected');
+    expect(await shipmentMoves(shipmentId, 'shipment_reject_back')).toBe(1);
+    expect(await rollState(a)).toEqual({ status: 'in_stock', warehouse: 'factory' });
+  });
+
+  it('SHP-2026-000161: a توب sold while on a sent طلبية is explained, and rejecting closes the line without touching stock', async () => {
+    const { rollIds: [a, b] } = await makeFactoryRolls(2);
+    const { shipmentId, lineIds: [la, lb] } = await draftWith([a, b]);
+    await submit(shipmentId, actorUserId);
+    // Before the lock existed a factory_direct sale could take a توب off a sent طلبية.
+    await withoutGuard((trx) => trx('rolls').where({ id: a }).update({ status: 'sold' }));
+
+    const detail = await getShipment(shipmentId);
+    expect(detail!.lines.find((l) => l.id === la)!.roll_issue_ar).toContain('«مباع»');
+    expect(detail!.lines.find((l) => l.id === lb)!.roll_issue_ar).toBeNull();
+
+    // «قبول الكل» explains which توب and where it went; nothing moves.
+    const err = await failure(reviewLines(shipmentId, actorUserId, { line_ids: [la, lb], action: 'accept' }));
+    expect(err.message).toBe('ROLL_NOT_IN_TRANSIT');
+    expect(err.details).toHaveLength(1);
+    expect(err.details![0]).toContain('«مباع»');
+    expect(await rollState(b)).toEqual({ status: 'in_transit', warehouse: 'factory' });
+
+    await reviewLines(shipmentId, actorUserId, { line_ids: [lb], action: 'accept' });
+    await reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'reject' });
+    const closed = await db('shipment_lines').where({ id: la }).first('status', 'reject_reason_ar');
+    expect(closed.status).toBe('rejected');
+    expect(closed.reject_reason_ar).toContain('أُغلق بدون حركة مخزون');
+    expect(await rollState(a)).toEqual({ status: 'sold', warehouse: 'factory' });
+    expect(await shipmentMoves(shipmentId, 'shipment_reject_back')).toBe(0);
+    expect((await db('shipments').where({ id: shipmentId }).first('status')).status).toBe('partial_approved');
+    const audit = await db('audit_log').where({ action: 'review_shipment_line', entity: 'shipment_line', entity_id: String(la) }).first('after_json');
+    expect(audit.after_json.closed_without_stock_move).toBe(true);
+  });
+
+  it('migration 106 clears legacy lines whose توب already left: draft line removed, sent line closed', async () => {
+    const { rollIds: [a, b] } = await makeFactoryRolls(2);
+    const draft = await draftWith([a]);
+    const sent = await draftWith([b]);
+    await submit(sent.shipmentId, actorUserId);
+
+    await db.transaction(async (trx) => {
+      await dropRollGuard(trx);
+      await trx('rolls').whereIn('id', [a, b]).update({ status: 'sold' });
+      await addRollGuard(trx);
+    });
+
+    expect(await db('shipment_lines').where({ id: draft.lineIds[0] }).first()).toBeUndefined();
+    const closed = await db('shipment_lines').where({ id: sent.lineIds[0] }).first('status', 'reject_reason_ar');
+    expect(closed.status).toBe('rejected');
+    expect(closed.reject_reason_ar).toContain('«مباع»');
+    expect((await db('shipments').where({ id: sent.shipmentId }).first('status')).status).toBe('rejected');
+    expect(await rollState(a)).toEqual({ status: 'sold', warehouse: 'factory' });
+    expect(await rollState(b)).toEqual({ status: 'sold', warehouse: 'factory' });
+    const audited = await db('audit_log').where({ action: 'guard_close_stale_shipment_line' })
+      .whereIn('entity_id', [String(draft.lineIds[0]), String(sent.lineIds[0])]);
+    expect(audited).toHaveLength(2);
+    await deleteDraft(draft.shipmentId, actorUserId);
+  });
+
+  it('the database refuses to take a توب off an open طلبية by any path (migration 106)', async () => {
+    const { rollIds: [a] } = await makeFactoryRolls(1);
+    const { shipmentId } = await draftWith([a]);
+    await submit(shipmentId, actorUserId);
+
+    for (const patch of [{ status: 'sold' }, { status: 'in_stock' }, { warehouse: 'shop' }]) {
+      const e = await failure(db('rolls').where({ id: a }).update(patch));
+      expect((e as Error & { constraint?: string }).constraint).toBe('chk_roll_locked_in_shipment');
+    }
+    expect(await rollState(a)).toEqual({ status: 'in_transit', warehouse: 'factory' });
+
+    // A whole transaction is checked at COMMIT, so the review flow's intermediate state is fine.
+    const [la] = (await db('shipment_lines').where({ shipment_id: shipmentId }).pluck('id')) as number[];
+    await reviewLines(shipmentId, actorUserId, { line_ids: [Number(la)], action: 'accept' });
     expect(await rollState(a)).toEqual({ status: 'in_stock', warehouse: 'shop' });
   });
 
@@ -367,7 +473,7 @@ describe.skipIf(!RUN_DB).sequential('shipment review + in-transit lock', () => {
     expect(await code(reviewLine(shipmentId, la, actorUserId, 'accept'))).toBe('LINE_ALREADY_REVIEWED');
     expect(await code(reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'reset' }))).toBe('LINE_UNDO_NOT_ALLOWED');
 
-    await repairLegacyTransit(db);
+    await db.transaction((trx) => repairLegacyTransit(trx));
     expect((await db('shipment_lines').where({ id: la }).first('status')).status).toBe('pending');
     expect((await db('shipment_lines').where({ id: lb }).first('status')).status).toBe('pending');
     expect(await rollState(a)).toEqual({ status: 'in_transit', warehouse: 'factory' });
@@ -378,7 +484,7 @@ describe.skipIf(!RUN_DB).sequential('shipment review + in-transit lock', () => {
     expect(await shipmentMoves(shipmentId, 'shipment_reject_back')).toBe(0);
 
     // The repair is idempotent.
-    await repairLegacyTransit(db);
+    await db.transaction((trx) => repairLegacyTransit(trx));
     expect(await db('audit_log').where({ action: 'backfill_reopen_shipment_line' }).whereIn('entity_id', [String(la), String(lb)])).toHaveLength(2);
 
     await reviewLines(shipmentId, actorUserId, { line_ids: [la], action: 'accept' });
@@ -405,7 +511,7 @@ describe.skipIf(!RUN_DB).sequential('shipment review + in-transit lock', () => {
       },
       null,
     );
-    expect(await code(sale)).toBe('ROLL_NOT_AVAILABLE');
+    expect(await code(sale)).toBe('ROLL_IN_TRANSIT');
     expect(await rollState(a)).toEqual({ status: 'in_transit', warehouse: 'factory' });
     await deleteDraft(shipmentId, actorUserId);
   });

@@ -7,6 +7,7 @@ import {
 } from './returns.schemas.js';
 import * as svc from './returnsService.js';
 import { buildReturnSlipPdf } from '../../lib/pdf/return-slip.js';
+import { errorBody } from '../../lib/domainError.js';
 
 const ERR_MAP: Record<string, { status: number; message: string }> = {
   INVOICE_LINE_NOT_FOUND: { status: 404, message: 'لم يتم العثور على سطر الفاتورة الأصلي' },
@@ -35,7 +36,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
 function handleDomainError(e: unknown, res: Response): boolean {
   if (e instanceof Error && ERR_MAP[e.message]) {
     const { status, message } = ERR_MAP[e.message]!;
-    res.status(status).json({ error: e.message, message });
+    res.status(status).json(errorBody(e, message));
     return true;
   }
   return false;

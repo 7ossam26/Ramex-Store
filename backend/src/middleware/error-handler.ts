@@ -2,6 +2,7 @@ import type { ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
 import { logger } from '../lib/logger.js';
 import { env } from '../config/env.js';
+import { rollStatusAr, warehouseAr } from '../domain/items/rollState.js';
 
 /* Common Postgres SQLSTATEs we want to surface as clean Arabic messages
  * instead of leaking the raw English database message to the user. */
@@ -38,7 +39,23 @@ const CONSTRAINT_MESSAGES: Record<string, string> = {
   invoices_status_check: 'حالة الفاتورة غير مسموح بها',
   // migration 066
   stock_movements_event_type_check: 'نوع حركة المخزون غير مسموح به',
+  // migration 106
+  chk_roll_locked_in_shipment: 'لا يمكن تنفيذ العملية — التوب مضاف إلى طلبية مفتوحة ويجب أن يبقى «جاري الشحن» حتى يراجعها المحل',
 };
+
+/** migration 106 puts {barcode, shipment_no, status, warehouse} in DETAIL — safe and useful to show. */
+function rollLockExplanation(detail: string | undefined): { details?: string[]; hint: string } {
+  const hint = 'استلم التوب أو ارفضه من صفحة الطلبية أولاً، أو أزله من الطلبية إن كانت ما زالت مسودة.';
+  try {
+    const d = JSON.parse(detail ?? '') as { barcode: string; shipment_no: string; status: string; warehouse: string };
+    return {
+      details: [`${d.barcode}: مضاف إلى الطلبية ${d.shipment_no}، والعملية كانت ستجعله «${rollStatusAr(d.status)}» في ${warehouseAr(d.warehouse)}`],
+      hint,
+    };
+  } catch {
+    return { hint };
+  }
+}
 
 export const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
   if (err instanceof ZodError) {
@@ -64,10 +81,11 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
       },
       'db constraint violation',
     );
-    const pgBody: { error: string; message: string; constraint?: string; detail?: string } = {
+    const pgBody: { error: string; message: string; details?: string[]; hint?: string; constraint?: string; detail?: string } = {
       error: cfg.key,
       message,
     };
+    if (pg.constraint === 'chk_roll_locked_in_shipment') Object.assign(pgBody, rollLockExplanation(pg.detail));
     // Never in production — a constraint name is internal schema detail. But in
     // dev an opaque "القيمة المُدخلة غير مسموح بها" hides the one word the
     // driver already handed us, and costs hours of bisecting to recover.
@@ -83,9 +101,14 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
   // back to the client — the user shouldn't see English internals or stack frames.
   logger.error({ err, reqId: req.id }, 'unhandled error');
 
-  const body: { error: string; message: string; detail?: string } = {
+  // The reference lets whoever maintains the system find this exact failure in
+  // the server logs (logged above with the full reqId).
+  const ref = String(req.id ?? '').slice(0, 8);
+  const body: { error: string; message: string; hint: string; ref: string; detail?: string } = {
     error: 'internal',
     message: 'حدث خطأ غير متوقع، حاول مرة أخرى',
+    hint: `لو تكررت المشكلة أرسل رقم المرجع ${ref} للدعم الفني مع وصف ما كنت تفعله.`,
+    ref,
   };
   if (env.NODE_ENV !== 'production' && err instanceof Error) {
     body.detail = err.stack;

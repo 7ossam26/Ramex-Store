@@ -3,6 +3,7 @@ import { db } from '../../db/connection.js';
 import { auditFromService } from '../inventory/audit.helper.js';
 import { notify } from '../notifications/notificationsService.js';
 import { getSetting } from '../settings/settings.service.js';
+import { rollNotSellableError } from '../items/rollState.js';
 import { nextInvoiceNo } from './invoiceNumber.service.js';
 import { backCalculateDiscount, roundEgp } from './discountCalculator.js';
 import { settlePayment } from '../finance/paymentSettlementService.js';
@@ -86,7 +87,7 @@ async function lockAndValidateRolls(
   for (const id of rollIds) {
     const roll = byId.get(id);
     if (!roll) throw new Error('ROLL_NOT_FOUND');
-    if (roll.status !== 'in_stock') throw new Error('ROLL_NOT_AVAILABLE');
+    if (roll.status !== 'in_stock') throw await rollNotSellableError(trx, { id, status: roll.status });
     if (!roll.is_visible_at_pos) throw new Error('ROLL_NOT_VISIBLE_AT_POS');
     if (destination === 'factory_direct') {
       if (roll.warehouse !== 'factory') throw new Error('ROLL_NOT_AT_FACTORY');

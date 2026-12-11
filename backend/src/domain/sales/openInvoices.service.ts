@@ -5,6 +5,7 @@ import { notify } from '../notifications/notificationsService.js';
 import { backCalculateDiscount, roundEgp } from './discountCalculator.js';
 import { settlePayment } from '../finance/paymentSettlementService.js';
 import { getSetting } from '../settings/settings.service.js';
+import { rollNotSellableError } from '../items/rollState.js';
 import { resolveRollSaleQuantity } from './lineQuantity.js';
 import {
   lockAccessories,
@@ -740,7 +741,7 @@ export async function addLinesToOpenInvoice(
     for (const id of rollIds) {
       const r = locked.get(id);
       if (!r) throw new Error('ROLL_NOT_FOUND');
-      if (r.status !== 'in_stock') throw new Error('ROLL_NOT_AVAILABLE');
+      if (r.status !== 'in_stock') throw await rollNotSellableError(trx, { id, status: r.status });
       if (!r.is_visible_at_pos) throw new Error('ROLL_NOT_VISIBLE_AT_POS');
       if (destination === 'factory_direct') {
         if (r.warehouse !== 'factory') throw new Error('ROLL_NOT_AT_FACTORY');

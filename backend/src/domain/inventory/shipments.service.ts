@@ -4,6 +4,8 @@ import { nextShipmentNo } from './shipmentNumber.service.js';
 import { auditFromService } from './audit.helper.js';
 import { notify } from '../notifications/notificationsService.js';
 import { ACTIVE_ITEM_STATUSES, logItemEvent, recomputeRequestStatus } from '../stockRequests/requestStatus.js';
+import { describeRolls } from '../items/rollState.js';
+import { explainedError } from '../../lib/domainError.js';
 import type {
   Shipment,
   ShipmentLine,
@@ -194,7 +196,11 @@ async function undoLines(trx: Knex.Transaction, shipmentId: number, lines: Revie
       last?.reference_type === 'shipment' &&
       Number(last?.reference_id) === shipmentId;
     if (!untouched) {
-      throw Object.assign(new Error('LINE_UNDO_NOT_ALLOWED'), { barcodes: [line.internal_barcode] });
+      const where = (await describeRolls(trx, [Number(line.roll_id)])).get(Number(line.roll_id));
+      throw explainedError('LINE_UNDO_NOT_ALLOWED', {
+        barcodes: [line.internal_barcode],
+        details: [reservedAgain ? `${line.internal_barcode}: مطلوب مرة أخرى في طلب من المحل` : (where ?? line.internal_barcode)],
+      });
     }
 
     await trx('rolls').where({ id: line.roll_id }).update({
@@ -568,39 +574,64 @@ export async function reviewLines(
 
     // Only a توب still «جاري الشحن» in the factory can be received or sent
     // back — anything else would write a stock movement for stock that never
-    // left, or count it into the shop twice.
-    if (input.action !== 'reset') {
-      const notInTransit = targets.filter((l) => l.roll_status !== 'in_transit' || l.warehouse !== 'factory');
-      if (notInTransit.length > 0) {
-        throw Object.assign(new Error('ROLL_NOT_IN_TRANSIT'), { barcodes: notInTransit.map((l) => l.internal_barcode) });
-      }
+    // left, or count it into the shop twice. A توب that left the طلبية some
+    // other way (e.g. sold before the lock existed) cannot be received, but
+    // rejecting its line closes it without touching the stock. One that is
+    // simply back «متاح» in the factory is rejected the normal way.
+    const notInTransit = input.action === 'reset' ? [] : targets.filter((l) => l.roll_status !== 'in_transit' || l.warehouse !== 'factory');
+    const notInTransitText = await describeRolls(trx, notInTransit.map((l) => Number(l.roll_id)));
+    if (input.action === 'accept' && notInTransit.length > 0) {
+      throw explainedError('ROLL_NOT_IN_TRANSIT', {
+        barcodes: notInTransit.map((l) => l.internal_barcode),
+        details: notInTransit.map((l) => notInTransitText.get(Number(l.roll_id)) ?? l.internal_barcode),
+        hint: 'اضغط «رفض» على هذا البند لإغلاقه — التوب يبقى على حالته الحالية ولن يدخل مخزن المحل.',
+      });
     }
+    const stale = notInTransit.filter((l) => !(l.roll_status === 'in_stock' && l.warehouse === 'factory'));
+    const staleText = notInTransitText;
+    const staleIds = new Set(stale.map((l) => l.id));
+    const moving = targets.filter((l) => !staleIds.has(l.id));
 
     const newStatus = input.action === 'accept' ? 'accepted' : input.action === 'reject' ? 'rejected' : 'pending';
     const reason = input.action === 'reject' ? (input.reject_reason_ar?.trim() || null) : null;
     const targetIds = targets.map((l) => l.id);
 
-    if (input.action === 'accept') await receiveLines(trx, shipmentId, targets, actorUserId);
-    else if (input.action === 'reject') await returnLinesToFactory(trx, shipmentId, targets, reason, actorUserId);
+    if (input.action === 'accept') await receiveLines(trx, shipmentId, moving, actorUserId);
+    else if (input.action === 'reject') await returnLinesToFactory(trx, shipmentId, moving, reason, actorUserId);
     else await undoLines(trx, shipmentId, targets, actorUserId);
 
-    await trx('shipment_lines').whereIn('id', targetIds).update({
-      status: newStatus,
-      reject_reason_ar: reason,
-      updated_at: trx.fn.now(),
-    });
+    // The stored reason on a closed stale line says where its توب went.
+    const staleReason = (l: ReviewLineRow) =>
+      `أُغلق بدون حركة مخزون — ${staleText.get(Number(l.roll_id)) ?? l.internal_barcode}${reason ? ` — ${reason}` : ''}`;
+    if (moving.length > 0) {
+      await trx('shipment_lines').whereIn('id', moving.map((l) => l.id)).update({
+        status: newStatus,
+        reject_reason_ar: reason,
+        updated_at: trx.fn.now(),
+      });
+    }
+    for (const line of stale) {
+      await trx('shipment_lines').where({ id: line.id }).update({
+        status: newStatus,
+        reject_reason_ar: staleReason(line),
+        updated_at: trx.fn.now(),
+      });
+    }
 
     const rollWarehouse = input.action === 'accept' ? 'shop' : 'factory';
     const rollStatus = input.action === 'reset' ? 'in_transit' : 'in_stock';
     for (const line of targets) {
+      const isStale = staleIds.has(line.id);
       await auditFromService(trx, {
         actorUserId,
         action: input.action === 'reset' ? 'reset_shipment_line_review' : 'review_shipment_line',
         entity: 'shipment_line',
         entityId: line.id,
         before: { status: line.status, reject_reason_ar: line.reject_reason_ar, roll_warehouse: line.warehouse, roll_status: line.roll_status },
-        after: { status: newStatus, reject_reason_ar: reason, roll_warehouse: rollWarehouse, roll_status: rollStatus },
-        severity: 'medium',
+        after: isStale
+          ? { status: newStatus, reject_reason_ar: staleReason(line), roll_warehouse: line.warehouse, roll_status: line.roll_status, closed_without_stock_move: true }
+          : { status: newStatus, reject_reason_ar: reason, roll_warehouse: rollWarehouse, roll_status: rollStatus },
+        severity: isStale ? 'high' : 'medium',
       });
     }
 
@@ -684,10 +715,24 @@ export async function getShipment(id: number): Promise<ShipmentWithLines | undef
       'r.length_m',
       'r.reference_price_per_unit',
       'r.internal_barcode',
+      'r.status as roll_status',
+      'r.warehouse as roll_warehouse',
     )
     .orderBy('r.fabric_id', 'asc')
     .orderBy('sl.id', 'asc');
-  return { ...(shipment as Shipment), lines };
+
+  // A pending line whose توب is no longer «جاري الشحن» in the factory cannot
+  // be received — say where the توب went so the reviewer can close the line.
+  const open = (ACTIVE_SHIPMENT_STATUSES as readonly string[]).includes(shipment.status);
+  const stale = open
+    ? lines.filter((l) => l.status === 'pending' && (l.roll_status !== 'in_transit' || l.roll_warehouse !== 'factory'))
+    : [];
+  const issues = await describeRolls(db, stale.map((l) => Number(l.roll_id)));
+  const withIssues = lines.map(({ roll_warehouse: _w, ...l }) => ({
+    ...l,
+    roll_issue_ar: stale.some((s) => s.id === l.id) ? issues.get(Number(l.roll_id)) ?? null : null,
+  }));
+  return { ...(shipment as Shipment), lines: withIssues };
 }
 
 export async function listFactoryRolls(filters: ListFactoryRollsQueryInput): Promise<Array<{

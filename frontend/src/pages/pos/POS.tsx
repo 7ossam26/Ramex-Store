@@ -2283,7 +2283,7 @@ function PaymentForm({
       {submitError && (
         <div className="flex items-center gap-2 text-sm text-danger-foreground bg-danger-subtle border border-danger/30 rounded-md p-2">
           <AlertTriangle className="size-4 shrink-0 text-danger" />
-          <span>{submitError}</span>
+          <span className="whitespace-pre-line">{submitError}</span>
         </div>
       )}
 

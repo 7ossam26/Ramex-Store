@@ -21,6 +21,7 @@ import { buildReportExcel } from '../../lib/reports/excelExport.js';
 import { buildPrintableHtml } from '../../lib/reports/printableHtml.js';
 import { auditFromService } from '../inventory/audit.helper.js';
 import { db } from '../../db/connection.js';
+import { errorBody } from '../../lib/domainError.js';
 
 /** First day of the current Cairo-local month, `YYYY-MM-DD`. */
 function firstOfCairoMonth(): string {
@@ -35,7 +36,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
 function handleDomainError(e: unknown, res: Response): boolean {
   if (e instanceof Error && ERR_MAP[e.message]) {
     const { status, message } = ERR_MAP[e.message]!;
-    res.status(status).json({ error: e.message, message });
+    res.status(status).json(errorBody(e, message));
     return true;
   }
   return false;

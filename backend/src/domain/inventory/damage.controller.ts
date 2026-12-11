@@ -6,6 +6,7 @@ import {
 } from './inventory.schemas.js';
 import * as svc from './damage.service.js';
 import { ROLL_IN_TRANSIT_MESSAGE } from '../items/rollLock.js';
+import { errorBody } from '../../lib/domainError.js';
 
 const ERR_MAP: Record<string, { status: number; message: string }> = {
   ROLL_NOT_FOUND: { status: 404, message: 'التوب غير موجود' },
@@ -19,7 +20,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
 function handleDomainError(e: unknown, res: Response): boolean {
   if (e instanceof Error && ERR_MAP[e.message]) {
     const { status, message } = ERR_MAP[e.message]!;
-    res.status(status).json({ error: e.message, message });
+    res.status(status).json(errorBody(e, message));
     return true;
   }
   return false;

@@ -168,6 +168,8 @@ describe.skipIf(!RUN_DB).sequential('stock requests - database guarantees (migra
     const rollB = await makeFactoryRoll();
     const shipment1 = await makeLinkedDraft(r1);
     const shipment2 = await makeLinkedDraft(r2);
+    // A توب on a pending line must be «جاري الشحن» (migration 106), as addRoll leaves it.
+    await db('rolls').whereIn('id', [rollA, rollB]).update({ status: 'in_transit' });
 
     // a proper packing item: line + item written in ONE transaction
     const itemId = await db.transaction(async (trx) => {
@@ -188,6 +190,7 @@ describe.skipIf(!RUN_DB).sequential('stock requests - database guarantees (migra
 
     // wrong roll: the line is for rollB, the item claims rollC
     const rollC = await makeFactoryRoll();
+    await db('rolls').where({ id: rollC }).update({ status: 'in_transit' });
     const wrongRoll = await db.transaction(async (trx) => {
       const [{ id: lineId }] = await trx('shipment_lines').insert({ shipment_id: shipment1, roll_id: rollB, status: 'pending' }).returning('id');
       return pgCode(trx('stock_request_items').insert({ request_id: r1, roll_id: rollC, status: 'packing', shipment_id: shipment1, shipment_line_id: lineId }));
@@ -196,6 +199,7 @@ describe.skipIf(!RUN_DB).sequential('stock requests - database guarantees (migra
 
     // wrong shipment for the line: the line sits on shipment1, the item claims shipment2 (a valid shipment of r2)
     const rollD = await makeFactoryRoll();
+    await db('rolls').where({ id: rollD }).update({ status: 'in_transit' });
     const wrongLineShipment = await db.transaction(async (trx) => {
       const [{ id: lineId }] = await trx('shipment_lines').insert({ shipment_id: shipment1, roll_id: rollD, status: 'pending' }).returning('id');
       return pgCode(trx('stock_request_items').insert({ request_id: r2, roll_id: rollD, status: 'packing', shipment_id: shipment2, shipment_line_id: lineId }));
@@ -210,6 +214,8 @@ describe.skipIf(!RUN_DB).sequential('stock requests - database guarantees (migra
     const r = await makeRequest();
     const roll = await makeFactoryRoll();
     const shipment = await makeLinkedDraft(r);
+    // «جاري الشحن» as addRoll leaves it, so only the missing item can fail the insert.
+    await db('rolls').where({ id: roll }).update({ status: 'in_transit' });
 
     // direct insert, no item => the deferred trigger rejects it when the transaction commits
     expect(await pgCode(db('shipment_lines').insert({ shipment_id: shipment, roll_id: roll, status: 'pending' }))).toBe(CHECK_VIOLATION);

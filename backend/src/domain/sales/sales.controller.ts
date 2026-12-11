@@ -16,6 +16,7 @@ import { auditLog } from '../../middleware/audit.js';
 import { getSalesExport, salesToExport } from './salesExport.service.js';
 import { buildReportExcel } from '../../lib/reports/excelExport.js';
 import { formatCairo, cairoToday } from '../../lib/datetime/cairo.js';
+import { errorBody } from '../../lib/domainError.js';
 
 const ERR_MAP: Record<string, { status: number; message: string }> = {
   CUSTOMER_NOT_FOUND: { status: 404, message: 'العميل غير موجود' },
@@ -24,6 +25,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
   ACCESSORY_NOT_FOUND: { status: 404, message: 'الاكسسوار غير موجود' },
   ACCESSORY_QTY_INSUFFICIENT: { status: 409, message: 'الكمية المتاحة من الاكسسوار غير كافية' },
   ROLL_NOT_AVAILABLE: { status: 409, message: 'هذا التوب غير متاح للبيع' },
+  ROLL_IN_TRANSIT: { status: 409, message: 'هذا التوب جاري شحنه ضمن طلبية — لا يمكن بيعه الآن' },
   ROLL_NOT_VISIBLE_AT_POS: { status: 409, message: 'التوب مخفي عن نقطة البيع' },
   ROLL_NOT_AT_SHOP: { status: 409, message: 'التوب ليس داخل مخزن المحل' },
   ROLL_NOT_AT_FACTORY: { status: 409, message: 'هذا التوب ليس داخل مخزن المصنع' },
@@ -60,7 +62,7 @@ const ERR_MAP: Record<string, { status: number; message: string }> = {
 function handleDomainError(e: unknown, res: Response): boolean {
   if (e instanceof Error && ERR_MAP[e.message]) {
     const { status, message } = ERR_MAP[e.message]!;
-    res.status(status).json({ error: e.message, message });
+    res.status(status).json(errorBody(e, message));
     return true;
   }
   return false;

@@ -29,7 +29,7 @@ export function ErrorBanner({
         <AlertTriangle className="size-5 text-danger shrink-0 mt-0.5" aria-hidden />
         <div className="min-w-0">
           <p className="font-medium text-danger-foreground">{title}</p>
-          <p className="text-sm text-danger-foreground/80 mt-0.5">{description}</p>
+          <p className="text-sm text-danger-foreground/80 mt-0.5 whitespace-pre-line">{description}</p>
         </div>
       </div>
       {onRetry && (

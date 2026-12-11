@@ -46,6 +46,9 @@ export type ShipmentLineDetail = ShipmentLine & {
   length_m: string | null;
   reference_price_per_unit: string | null;
   internal_barcode: string;
+  roll_status: string;
+  /** Set on a pending line whose توب is no longer «جاري الشحن»: where it is now. */
+  roll_issue_ar: string | null;
 };
 
 export type ShipmentWithLines = Shipment & {

@@ -99,7 +99,7 @@ export function Toast({
           >
             <div className="flex items-start gap-2 p-3">
               <Icon className={cn('size-5 shrink-0 mt-0.5', toneIconColor[tone])} aria-hidden />
-              <p className="text-sm font-medium flex-1">{message}</p>
+              <p className="text-sm font-medium flex-1 whitespace-pre-line">{message}</p>
               {dismissible && (
                 <button
                   onClick={onClose}
